@@ -91,6 +91,13 @@ https://miro.com/app/board/uXjVH5f85_o=/?share_link_id=444920103157
 Ficam em [`TC1.RepairShop/docs/adr`](TC1.RepairShop/docs/adr):
 
 - [ADR-001: Separação em quatro repositórios](TC1.RepairShop/docs/adr/ADR-001-separacao-em-quatro-repositorios.md)
+- [ADR-002: Homologação e produção na mesma infraestrutura](TC1.RepairShop/docs/adr/ADR-002-ambientes-homolog-e-prod.md)
+- [ADR-003: Observabilidade com Datadog](TC1.RepairShop/docs/adr/ADR-003-observabilidade-com-datadog.md)
+
+### Observabilidade
+
+O que a API precisa emitir para o monitoramento no Datadog (labels, health checks, logs JSON, eventos)
+está no [contrato de observabilidade](TC1.RepairShop/docs/observability.md).
 
 ## APIs da fase 2
 
