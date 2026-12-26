@@ -94,6 +94,13 @@ Ficam em [`TC1.RepairShop/docs/adr`](TC1.RepairShop/docs/adr):
 - [ADR-002: Homologação e produção na mesma infraestrutura](TC1.RepairShop/docs/adr/ADR-002-ambientes-homolog-e-prod.md)
 - [ADR-003: Observabilidade com Datadog](TC1.RepairShop/docs/adr/ADR-003-observabilidade-com-datadog.md)
 
+### Decisões técnicas (RFCs)
+
+Ficam em [`TC1.RepairShop/docs/rfc`](TC1.RepairShop/docs/rfc):
+
+- [RFC-001: Escolha da nuvem](TC1.RepairShop/docs/rfc/RFC-001-escolha-da-nuvem.md)
+- [RFC-002: Banco de dados gerenciado](TC1.RepairShop/docs/rfc/RFC-002-banco-de-dados-gerenciado.md)
+
 ### Observabilidade
 
 O que a API precisa emitir para o monitoramento no Datadog (labels, health checks, logs JSON, eventos)
@@ -129,31 +136,51 @@ A lista completa está no Swagger (ver [Collection das APIs](#collection-das-api
 
 ```mermaid
 flowchart LR
-    user([Cliente / Postman]) -->|HTTP| lb
-    ext([Sistema externo de orçamentos]) -->|aprovação ou recusa| lb
+    user([Cliente / Postman]) -->|HTTPS| apigw
+    ext([Sistema externo de orçamentos]) -->|aprovação ou recusa| apigw
 
     subgraph aws["AWS Academy Learner Lab · us-east-1"]
-        subgraph vpc["VPC 10.0.0.0/16 · 2 subnets públicas em 2 AZs"]
+        apigw["Amazon API Gateway"]
+        ssm[("SSM Parameter Store<br/>connection strings")]
+        subgraph vpc["VPC 10.0.0.0/16 · 2 subnets em 2 AZs"]
+            lambda["Lambda de autenticação<br/>CPF → JWT"]
             lb["Load Balancer<br/>(Service do Kubernetes)"]
             subgraph eks["Amazon EKS 1.36 · nós t3.small (1 a 3)"]
-                pods["Pods da API .NET 10<br/>Api · Application · Domain · Infrastructure"]
-                hpa[["HPA + metrics-server"]]
-                hpa -.->|escala por CPU/memória| pods
+                subgraph ns["namespaces homolog e prod"]
+                    pods["Pods da API .NET 10"]
+                    hpa[["HPA + metrics-server"]]
+                end
+                agent["Datadog Agent<br/>e Cluster Agent"]
             end
             db[("Amazon RDS<br/>SQL Server 2022 Express")]
         end
     end
 
+    apigw -->|POST /auth| lambda
+    apigw -->|demais rotas, com Bearer token| lb
     lb --> pods
-    pods -->|"1433 (só a partir do cluster)"| db
+    hpa -.->|escala por CPU/memória| pods
+    lambda -->|"1433 (SG db-clients)"| db
+    pods -->|"1433 (SG do cluster)"| db
+    ssm -.->|lida no deploy| pods
+    ssm -.->|lida no deploy| lambda
     pods -->|e-mail| sendgrid([SendGrid])
+    agent -->|métricas, traces e logs| datadog([Datadog · US5])
+    agent -.->|coleta| pods
+
+    classDef pending stroke-dasharray: 5 5
+    class apigw,lambda pending
 ```
 
-A rede, o cluster, os nós e o metrics-server são criados pelo
-[tc1-repairshop-infra-k8s](https://github.com/Gabrielxtw/tc1-repairshop-infra-k8s), e o banco pelo
-[tc1-repairshop-infra-db](https://github.com/Gabrielxtw/tc1-repairshop-infra-db), ambos com Terraform
-(ver [Infraestrutura](#infraestrutura)). O Load Balancer é criado pelo Kubernetes a partir do Service
-da API.
+| Componente | Repositório |
+|---|---|
+| VPC, EKS, metrics-server e Datadog (agent, monitores e dashboard) | [tc1-repairshop-infra-k8s](https://github.com/Gabrielxtw/tc1-repairshop-infra-k8s) |
+| RDS e connection strings no SSM | [tc1-repairshop-infra-db](https://github.com/Gabrielxtw/tc1-repairshop-infra-db) |
+| Lambda de autenticação e API Gateway | [tc1-repairshop-lambda-auth](https://github.com/Gabrielxtw/tc1-repairshop-lambda-auth) |
+| API, manifests Kubernetes e Load Balancer (criado pelo Service) | este repositório |
+
+Os componentes tracejados ainda estão em desenvolvimento. A infraestrutura é criada com Terraform (ver
+[Infraestrutura](#infraestrutura)).
 
 ### Fluxo de deploy
 
