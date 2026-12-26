@@ -90,24 +90,26 @@ jobs:
             "-reporttypes:Html;TextSummary" \
             "-minimumCoverageThresholds:lineCoverage=80"
 
-  terraform:
-    name: Terraform & Deploy
+  deploy:
+    name: Deploy
     needs: test-and-coverage
     # Deploys only from main (push or manual run); pull requests stop after the tests.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    # Same group as infra.yml, so two Terraform runs never touch the state at the same time.
+    # Two deploys never change the cluster at the same time.
     concurrency:
-      group: terraform
+      group: deploy
       cancel-in-progress: false
     env:
-      TF_IN_AUTOMATION: "true"
-      TF_INPUT: "false"
+      # The cluster comes from tc1-repairshop-infra-k8s and the database connection string from
+      # tc1-repairshop-infra-db (SSM Parameter Store); this job only deploys the API.
+      CLUSTER_NAME: tc1-repairshop
+      DB_CONNECTION_PARAMETER: /tc1-repairshop/prod/db/connection-string
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
 
-      # Fails before creating anything if the app secrets are missing from the repository settings.
+      # Fails before touching the cluster if the app secrets are missing from the repository settings.
       - name: Check the app secrets
         env:
           JWT_SECRET: ${{ secrets.JWT_SECRET }}
@@ -122,12 +124,6 @@ jobs:
             exit 1
           fi
 
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v4
-        with:
-          terraform_version: "1.16.6"
-          terraform_wrapper: false
-
       - name: Configure AWS credentials (Learner Lab session)
         uses: aws-actions/configure-aws-credentials@v6
         with:
@@ -136,41 +132,14 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
 
-      # Learner Lab does not let Terraform manage S3 buckets, so the state bucket is created here,
-      # once per AWS account (each lab is a different account).
-      - name: Ensure the Terraform state bucket exists
+      - name: Connect to the cluster
         run: |
-          BUCKET="tc1-repairshop-tfstate-$(aws sts get-caller-identity --query Account --output text)"
-          if ! aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
-            aws s3api create-bucket --bucket "$BUCKET" --region us-east-1
-            aws s3api wait bucket-exists --bucket "$BUCKET"
-          fi
-          aws s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Enabled \
-            || echo "::warning::Could not enable versioning on $BUCKET"
-          echo "TF_STATE_BUCKET=$BUCKET" >> "$GITHUB_ENV"
-
-      - name: Terraform apply (cluster and database)
-        working-directory: TC1.RepairShop/infra
-        run: |
-          terraform init -backend-config="bucket=$TF_STATE_BUCKET"
-          terraform plan -out=tfplan
-          terraform apply tfplan
-
-      # The API runs its database migrations at startup, so the first deploy waits until the
-      # SQL Server host finishes its first boot (installs Docker and pulls the image).
-      - name: Wait for the database
-        working-directory: TC1.RepairShop/infra
-        run: |
-          aws eks update-kubeconfig --region us-east-1 --name "$(terraform output -raw cluster_name)"
-          DB_HOST="$(terraform output -raw db_host)"
-          kubectl delete job db-wait --ignore-not-found
-          kubectl create job db-wait --image=bash:5.2 -- \
-            bash -c "until (echo > /dev/tcp/$DB_HOST/1433) 2>/dev/null; do sleep 10; done"
-          kubectl wait --for=condition=complete job/db-wait --timeout=15m
-          kubectl delete job db-wait
+          aws eks update-kubeconfig --region us-east-1 --name "$CLUSTER_NAME" || {
+            echo "::error::Could not reach EKS cluster $CLUSTER_NAME. Is tc1-repairshop-infra-k8s applied in this AWS account?"
+            exit 1
+          }
 
       - name: Create the app Secret
-        working-directory: TC1.RepairShop/infra
         env:
           JWT_SECRET: ${{ secrets.JWT_SECRET }}
           SEED_ADMIN_PASSWORD: ${{ secrets.SEED_ADMIN_PASSWORD }}
@@ -181,7 +150,11 @@ jobs:
             echo "::warning::Repository secret SENDGRID_API_KEY is not set: the API runs, but e-mails are not sent."
             SENDGRID_API_KEY="SG.not-configured"
           fi
-          CONN="$(terraform output -raw db_connection_string)"
+          CONN="$(aws ssm get-parameter --with-decryption --name "$DB_CONNECTION_PARAMETER" \
+            --query Parameter.Value --output text)" || {
+            echo "::error::Could not read SSM parameter $DB_CONNECTION_PARAMETER. Is tc1-repairshop-infra-db applied in this AWS account?"
+            exit 1
+          }
           echo "::add-mask::$CONN"
           kubectl create secret generic app-secrets \
             --from-literal=ConnectionStrings__DefaultConnection="$CONN" \

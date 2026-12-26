@@ -4,7 +4,7 @@ metadata:
   name: dotnet-service
 spec:
   # On EKS this creates a public AWS load balancer (the API answers on port 8080).
-  # Delete this Service before terraform destroy, or the VPC cannot be removed.
+  # Delete this Service before destroying tc1-repairshop-infra-k8s, or the VPC cannot be removed.
   type: LoadBalancer
   selector:
     app: webapp

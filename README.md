@@ -4,6 +4,18 @@ Sistema projetado para a gestão da oficina mecânica Auto Repair, com o objetiv
 operacional, resolver problemas de priorização de atendimentos, controlar estoques/insumos e gerenciar
 orçamentos e Ordens de Serviço (OS). Projeto do Tech Challenge da FIAP POSTECH SOAT.
 
+## Repositórios do projeto
+
+O projeto está dividido em quatro repositórios
+([ADR-001](TC1.RepairShop/docs/adr/ADR-001-separacao-em-quatro-repositorios.md)):
+
+| Repositório | Conteúdo |
+|---|---|
+| **TC-1-auto-repair** (este) | API .NET, Dockerfile e manifests Kubernetes |
+| [tc1-repairshop-infra-k8s](https://github.com/Gabrielxtw/tc1-repairshop-infra-k8s) | Rede (VPC) e cluster EKS, com Terraform |
+| [tc1-repairshop-infra-db](https://github.com/Gabrielxtw/tc1-repairshop-infra-db) | Banco de dados gerenciado (Amazon RDS for SQL Server), com Terraform |
+| [tc1-repairshop-lambda-auth](https://github.com/Gabrielxtw/tc1-repairshop-lambda-auth) | Function serverless de autenticação por CPF |
+
 ## Escopo do sistema
 
 O projeto visa solucionar os principais gargalos operacionais, por meio de funcionalidades que irão
@@ -29,7 +41,7 @@ Evoluir a aplicação da fase 1 para garantir qualidade, resiliência e escalabi
 
 - .NET 10
 - Entity Framework Core 10
-- SQL Server 2022 (latest)
+- SQL Server 2022 (Amazon RDS na AWS; container no ambiente local)
 - Coverlet Collector 10
 - Report Generator 5.5.11
 - Mediatr
@@ -37,7 +49,7 @@ Evoluir a aplicação da fase 1 para garantir qualidade, resiliência e escalabi
 - SendGrid (notificações por e-mail)
 - Docker e Docker Compose
 - Kubernetes (Amazon EKS 1.36) com Horizontal Pod Autoscaler
-- Terraform (AWS Academy Learner Lab)
+- Terraform e AWS Academy Learner Lab (nos repositórios de infraestrutura)
 - GitHub Actions (CI/CD)
 
 ## Documentação
@@ -73,6 +85,12 @@ A estrutura do sistema está documentada utilizando a notação C4 Model:
 Para acessar o diagrama do Modelo C4 basta clicar no link abaixo.
 
 https://miro.com/app/board/uXjVH5f85_o=/?share_link_id=444920103157
+
+### Decisões de arquitetura (ADRs)
+
+Ficam em [`TC1.RepairShop/docs/adr`](TC1.RepairShop/docs/adr):
+
+- [ADR-001: Separação em quatro repositórios](TC1.RepairShop/docs/adr/ADR-001-separacao-em-quatro-repositorios.md)
 
 ## APIs da fase 2
 
@@ -115,7 +133,7 @@ flowchart LR
                 hpa[["HPA + metrics-server"]]
                 hpa -.->|escala por CPU/memória| pods
             end
-            db[("EC2 t3.medium<br/>SQL Server 2022 Express")]
+            db[("Amazon RDS<br/>SQL Server 2022 Express")]
         end
     end
 
@@ -124,9 +142,11 @@ flowchart LR
     pods -->|e-mail| sendgrid([SendGrid])
 ```
 
-A rede, o cluster, os nós, o metrics-server e o banco são criados pelo Terraform
-([detalhes e custos](TC1.RepairShop/infra/README.md)). O Load Balancer é criado pelo Kubernetes a
-partir do Service da API.
+A rede, o cluster, os nós e o metrics-server são criados pelo
+[tc1-repairshop-infra-k8s](https://github.com/Gabrielxtw/tc1-repairshop-infra-k8s), e o banco pelo
+[tc1-repairshop-infra-db](https://github.com/Gabrielxtw/tc1-repairshop-infra-db), ambos com Terraform
+(ver [Infraestrutura](#infraestrutura)). O Load Balancer é criado pelo Kubernetes a partir do Service
+da API.
 
 ### Fluxo de deploy
 
@@ -135,19 +155,19 @@ flowchart LR
     push([Push na main]) --> build["Build<br/>dotnet build"]
     build --> test["Testes<br/>cobertura mínima 80%"]
     test --> image["Build e push<br/>da imagem Docker"]
-    image --> tf["Terraform apply<br/>VPC · EKS · SQL Server"]
-    tf --> secret["Secret da aplicação<br/>banco · JWT · SendGrid"]
+    image --> secret["Secret da aplicação<br/>banco · JWT · SendGrid"]
     secret --> apply["kubectl apply<br/>manifestos k8s/"]
     apply --> cluster[("EKS")]
 
-    manual([Execução manual]) --> infra["infra.yml<br/>plan · apply · destroy"]
-    infra --> cluster
+    infra(["Repositórios infra-k8s e infra-db<br/>(Terraform)"]) -->|cria| cluster
+    infra -->|connection string| ssm[("SSM Parameter Store")]
+    ssm -->|lida no deploy| secret
 
     classDef pending stroke-dasharray: 5 5
     class image pending
 ```
 
-Etapas tracejadas ainda não estão implementadas (ver [Entregáveis](#entregáveis-da-fase-2)).
+Etapas tracejadas ainda não estão implementadas.
 
 ## Executando o projeto
 
@@ -212,47 +232,37 @@ kubectl port-forward --address 127.0.0.1 service/mssql-service 30101:1433    # o
 ### Amazon EKS
 
 O deploy na AWS é feito pela pipeline (ver [CI/CD](#cicd)). Para fazer à mão, depois de provisionar
-a infraestrutura (próxima seção), a partir de `TC1.RepairShop/infra`, com `JWT_SECRET`,
+a infraestrutura (ver [Infraestrutura](#infraestrutura)), na raiz do repositório, com `JWT_SECRET`,
 `SEED_ADMIN_PASSWORD` e `SENDGRID_API_KEY` definidos no terminal:
 
 ```bash
 aws eks update-kubeconfig --region us-east-1 --name tc1-repairshop
+CONN="$(aws ssm get-parameter --with-decryption --name /tc1-repairshop/prod/db/connection-string --query Parameter.Value --output text)"
 kubectl create secret generic app-secrets \
-  --from-literal=ConnectionStrings__DefaultConnection="$(terraform output -raw db_connection_string)" \
+  --from-literal=ConnectionStrings__DefaultConnection="$CONN" \
   --from-literal=Jwt__Secret="$JWT_SECRET" \
   --from-literal=SeedAdmin__Password="$SEED_ADMIN_PASSWORD" \
   --from-literal=SendGrid__ApiKey="${SENDGRID_API_KEY:-SG.not-configured}" \
   --dry-run=client -o yaml | kubectl apply -f -
-kubectl apply -f ../k8s/
+kubectl apply -f TC1.RepairShop/k8s/
 kubectl rollout restart deployment/dotnet-deployment   # os pods leem o Secret só ao iniciar
 kubectl get svc dotnet-service   # a API fica em http://<EXTERNAL-IP>:8080/swagger
 kubectl get hpa -w               # acompanha o autoscaling durante um teste de carga
 ```
 
-## Provisionamento da infraestrutura (Terraform)
+## Infraestrutura
 
-A pasta [`TC1.RepairShop/infra`](TC1.RepairShop/infra) cria, no AWS Academy Learner Lab, a rede
-(VPC), o cluster Kubernetes (EKS com metrics-server para o HPA) e o banco SQL Server (em EC2). Os
-recursos criados, o motivo de cada um, os custos e as limitações estão no
-[README da infra](TC1.RepairShop/infra/README.md).
+A infraestrutura da AWS (AWS Academy Learner Lab) fica em dois repositórios Terraform. O README de
+cada um descreve os recursos, os custos, as limitações e os passos para subir e destruir:
 
-Com as credenciais do lab em `~/.aws/credentials`, a partir de `TC1.RepairShop/infra` (bash/Git Bash):
+| Repositório | Cria |
+|---|---|
+| [tc1-repairshop-infra-k8s](https://github.com/Gabrielxtw/tc1-repairshop-infra-k8s) | VPC, cluster EKS 1.36 com metrics-server (para o HPA) |
+| [tc1-repairshop-infra-db](https://github.com/Gabrielxtw/tc1-repairshop-infra-db) | Amazon RDS for SQL Server 2022 Express e a connection string de cada ambiente no SSM Parameter Store |
 
-```bash
-# 1. Bucket do state, uma vez por conta (a pipeline faz isso sozinha)
-BUCKET=tc1-repairshop-tfstate-$(aws sts get-caller-identity --query Account --output text)
-aws s3api create-bucket --bucket "$BUCKET" --region us-east-1
-
-# 2. Provisionar (15 a 20 minutos); revise o plano antes do apply
-terraform init -backend-config="bucket=$BUCKET"
-terraform plan -out=tfplan
-terraform apply tfplan
-
-# 3. Destruir ao terminar: o EKS cobra mesmo com o lab parado
-kubectl delete -f ../k8s/   # remove primeiro o Load Balancer criado pelo Kubernetes
-terraform plan -destroy -out=tfplan
-terraform apply tfplan
-```
+Ordem para subir: infra-k8s → infra-db → lambda-auth → esta aplicação. Para destruir, a ordem é a
+inversa, começando por `kubectl delete -f TC1.RepairShop/k8s/`, que remove o Load Balancer criado
+pelo Kubernetes (ele impede a exclusão da VPC). O EKS e o RDS cobram mesmo com o lab parado.
 
 ## CI/CD
 
@@ -260,8 +270,10 @@ terraform apply tfplan
 |---|---|---|
 | [`dotnet-pipeline.yml`](.github/workflows/dotnet-pipeline.yml) · *Build* | push e PR na `main` | Restore e build em Release |
 | [`dotnet-pipeline.yml`](.github/workflows/dotnet-pipeline.yml) · *Testes e cobertura* | depois do build | Testes unitários e de integração; falha com menos de 80% de cobertura de linhas |
-| [`dotnet-pipeline.yml`](.github/workflows/dotnet-pipeline.yml) · *Terraform & Deploy* | só na `main` | Confere os secrets, cria o bucket do state se precisar, roda o `terraform apply` (cluster e banco), espera o banco ficar pronto, cria o Secret da aplicação, aplica os manifestos e reinicia a API |
-| [`infra.yml`](.github/workflows/infra.yml) | PR e push na `main` com mudanças em `infra/`; execução manual | `fmt` e `validate`; na execução manual, também `plan`, `apply` ou `destroy` |
+| [`dotnet-pipeline.yml`](.github/workflows/dotnet-pipeline.yml) · *Deploy* | só na `main` | Confere os secrets, lê a connection string do banco no SSM, cria o Secret da aplicação no cluster `tc1-repairshop`, aplica os manifestos e reinicia a API |
+
+O deploy não cria infraestrutura: o cluster e o banco precisam existir antes (ver
+[Infraestrutura](#infraestrutura)).
 
 Secrets do repositório (Settings → Secrets and variables → Actions):
 
@@ -272,7 +284,7 @@ Secrets do repositório (Settings → Secrets and variables → Actions):
 | `SEED_ADMIN_PASSWORD` | Senha do usuário admin criado na primeira subida da API |
 | `SENDGRID_API_KEY` *(opcional)* | Chave do SendGrid; sem ela a API funciona, mas não envia e-mails |
 
-Sem `JWT_SECRET` ou `SEED_ADMIN_PASSWORD`, o job falha logo no início, antes de criar qualquer recurso.
+Sem `JWT_SECRET` ou `SEED_ADMIN_PASSWORD`, o job de deploy falha logo no início, antes de alterar o cluster.
 
 ## Relatório de Cobertura de Código
 
